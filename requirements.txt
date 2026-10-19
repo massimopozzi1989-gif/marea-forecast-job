@@ -1,0 +1,6 @@
+eccodes>=2.43
+numpy>=1.26
+requests>=2.31
+copernicusmarine>=2.3
+xarray>=2024.1
+cftime>=1.6

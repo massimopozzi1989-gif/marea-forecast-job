@@ -1,0 +1,3 @@
+__pycache__/
+*.json
+!supplemental_beaches.json
