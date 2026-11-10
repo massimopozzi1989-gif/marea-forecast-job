@@ -469,6 +469,15 @@ def upload(url: str, service_key: str, payload: list[dict]):
     log(f"Uploaded {len(payload)} cells")
 
 
+def has_near_term_wind(row: dict) -> bool:
+    """Require a usable current reading and at least 20 paired hours in the first day."""
+    pairs = [
+        speed is not None and direction is not None
+        for speed, direction in zip((row["wind_kmh"] or [])[:24], (row["wind_dir"] or [])[:24])
+    ]
+    return any(pairs[:2]) and sum(pairs) >= 20
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--dry-run", metavar="FILE", help="write the rows to FILE instead of uploading")
@@ -514,6 +523,15 @@ def main() -> int:
         return 1
 
     payload = rows(cells, series, sources_text)
+    usable = [row for row in payload if has_near_term_wind(row)]
+    coverage = len(usable) / len(payload) if payload else 0.0
+    log(f"Near-term wind coverage: {len(usable)}/{len(payload)} cells ({coverage:.1%})")
+    if coverage < 0.90:
+        log("::error::Near-term wind coverage is below 90%; keeping the last published forecasts")
+        return 1
+    if len(usable) < len(payload):
+        log(f"::warning::Keeping previous forecasts for {len(payload) - len(usable)} incomplete cells")
+    payload = usable
     if args.dry_run:
         pathlib.Path(args.dry_run).write_text(json.dumps(payload, separators=(",", ":")))
         log(f"Wrote {len(payload)} cells to {args.dry_run}")
