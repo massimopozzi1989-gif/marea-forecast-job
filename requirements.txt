@@ -4,3 +4,4 @@ requests>=2.31
 copernicusmarine>=2.3
 xarray>=2024.1
 cftime>=1.6
+scipy>=1.12
