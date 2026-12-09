@@ -24,7 +24,6 @@ Environment:
 from __future__ import annotations
 
 import argparse
-import bz2
 import concurrent.futures as cf
 import datetime as dt
 import json
@@ -38,6 +37,7 @@ import time
 import eccodes
 import numpy as np
 import requests
+from scipy.spatial import cKDTree
 
 HOURS = 168
 CELL_SIZE = 0.1
@@ -50,7 +50,10 @@ SUPPLEMENTAL_CANDIDATES = [
 ]
 USER_AGENT = "MareaForecastJob/1.0 (https://github.com/massimopozzi1989-gif/marea-privacy/issues)"
 
-ICON_BASE = "https://opendata.dwd.de/weather/nwp/icon-eu/grib"
+ICON_BASE = "https://opendata.dwd.de/weather/nwp/v1/m/icon-eu/p"
+ICON_GRID_UUID = "832c1507fbc73eb384139890094d2c60"
+ICON_GRID_POINTS = 768608
+ICON_MAX_DISTANCE_KM = 20.0
 ICON_VARS = ["u_10m", "v_10m", "vmax_10m", "t_2m", "ww"]
 ICON_STEPS = list(range(0, 79)) + list(range(81, 121, 3))
 
@@ -198,43 +201,93 @@ def put_wind(series: Series, hour: int, u: np.ndarray, v: np.ndarray, only_missi
 # DWD ICON-EU
 # ---------------------------------------------------------------------------
 
+def icon_url(var: str, run: dt.datetime, step: int) -> str:
+    return f"{ICON_BASE}/{var.upper()}/r/{run:%Y-%m-%dT%H}%3A00/s/PT{step:03d}H00M.grib2"
+
+
 def latest_icon_run(now: dt.datetime) -> dt.datetime:
-    """Newest 00/06/12/18 run whose last file (120 h) is already published."""
+    """Newest complete 00/06/12/18 run; intervening cycles have shorter range."""
     base = now.replace(minute=0, second=0, microsecond=0, hour=now.hour - now.hour % 6)
     for back in range(0, 5):
         run = base - dt.timedelta(hours=6 * back)
-        stamp = run.strftime("%Y%m%d%H")
-        url = f"{ICON_BASE}/{run:%H}/ww/icon-eu_europe_regular-lat-lon_single-level_{stamp}_120_WW.grib2.bz2"
-        if requests.head(url, headers={"User-Agent": USER_AGENT}, timeout=30).status_code == 200:
-            return run
+        url = icon_url("ww", run, 120)
+        try:
+            with requests.get(url, headers={"User-Agent": USER_AGENT, "Range": "bytes=0-3"},
+                              stream=True, timeout=15) as result:
+                log(f"ICON-EU probe {run:%Y%m%d%H}: {result.status_code}")
+                if result.status_code in (200, 206) and result.raw.read(4) == b"GRIB":
+                    return run
+        except requests.RequestException as exc:
+            log(f"ICON-EU probe {run:%Y%m%d%H}: {exc}")
     raise RuntimeError("No complete ICON-EU run found")
 
 
+def check_icon_grid(handle, values: np.ndarray) -> None:
+    uuid = eccodes.codes_get_string(handle, "uuidOfHGrid").replace("-", "").lower()
+    if uuid != ICON_GRID_UUID or len(values) != ICON_GRID_POINTS:
+        raise RuntimeError(f"Unexpected ICON-EU grid UUID/size: {uuid}/{len(values)}")
+
+
+def icon_coord(run: dt.datetime, name: str) -> np.ndarray:
+    raw = get(icon_url(name, run, 0))
+    if not raw:
+        raise RuntimeError(f"Missing ICON-EU coordinate field {name}")
+    coords = []
+    for _, _, values, handle in read_messages(raw):
+        check_icon_grid(handle, values)
+        unit = eccodes.codes_get_string(handle, "units").lower()
+        if unit in ("rad", "radian", "radians"):
+            coords.append(values)
+        elif unit in ("degree", "degrees", "deg", "degree_east", "degree_north", "degree n", "degree e"):
+            coords.append(np.deg2rad(values))
+        else:
+            raise RuntimeError(f"Unexpected ICON-EU {name} units: {unit}")
+    if len(coords) != 1 or not np.isfinite(coords[0]).all():
+        raise RuntimeError(f"Invalid ICON-EU coordinate field {name}")
+    return coords[0]
+
+
+def xyz(lat: np.ndarray, lon: np.ndarray) -> np.ndarray:
+    c = np.cos(lat)
+    return np.column_stack((c * np.cos(lon), c * np.sin(lon), np.sin(lat)))
+
+
+def icon_indices(run: dt.datetime, points: np.ndarray) -> np.ndarray:
+    with cf.ThreadPoolExecutor(max_workers=2) as pool:
+        a, b = [pool.submit(icon_coord, run, name) for name in ("clat", "clon")]
+        lat, lon = a.result(), b.result()
+    if np.max(np.abs(lat)) > np.pi / 2 or np.max(np.abs(lon)) > 2 * np.pi:
+        raise RuntimeError("Invalid ICON-EU coordinate ranges")
+    distance, idx = cKDTree(xyz(lat, lon)).query(xyz(*np.deg2rad(points).T))
+    km = 2 * 6371.0 * np.arcsin(np.minimum(distance / 2, 1))
+    log(f"ICON-EU nearest cell: max {km.max():.2f} km; rejected {(km > ICON_MAX_DISTANCE_KM).sum()}")
+    return np.where(km <= ICON_MAX_DISTANCE_KM, idx, -1)
+
+
 def load_icon(series: Series, points: np.ndarray) -> str:
-    run = latest_icon_run(dt.datetime.now(dt.timezone.utc))
+    run = latest_icon_run(series.start)
     stamp = run.strftime("%Y%m%d%H")
     log(f"ICON-EU run {stamp}: {len(ICON_STEPS)} steps x {len(ICON_VARS)} variables")
 
     def fetch(var: str, step: int):
-        url = (f"{ICON_BASE}/{run:%H}/{var}/icon-eu_europe_regular-lat-lon_single-level_"
-               f"{stamp}_{step:03d}_{var.upper()}.grib2.bz2")
-        raw = get(url)
-        return var, step, (bz2.decompress(raw) if raw else None)
+        return var, step, get(icon_url(var, run, step))
 
     by_step: dict[int, dict[str, np.ndarray]] = {}
     valid_by_step: dict[int, dt.datetime] = {}
-    idx = None
+    idx = icon_indices(run, points)
     # Threads only download; decoding stays on this thread. as_completed keeps
     # at most a few decompressed fields (~4 MB each) waiting in memory.
-    with cf.ThreadPoolExecutor(max_workers=8) as pool:
-        futures = [pool.submit(fetch, v, s) for s in ICON_STEPS for v in ICON_VARS]
+    with cf.ThreadPoolExecutor(max_workers=12) as pool:
+        futures = [pool.submit(fetch, v, step) for step in ICON_STEPS for v in ICON_VARS
+                   if series.hour(run + dt.timedelta(hours=step)) is not None]
         for future in cf.as_completed(futures):
             var, step, data = future.result()
             if data is None:
                 continue
             for valid, _, values, handle in read_messages(data):
-                if idx is None:
-                    idx = grid_indices(handle, points)
+                check_icon_grid(handle, values)
+                if valid != run + dt.timedelta(hours=step):
+                    raise RuntimeError(f"Unexpected ICON-EU valid time for {var}/{step}: {valid}")
                 by_step.setdefault(step, {})[var] = sample(values, idx)
                 valid_by_step[step] = valid
 
