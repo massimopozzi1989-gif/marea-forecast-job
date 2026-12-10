@@ -24,8 +24,8 @@ Environment:
 from __future__ import annotations
 
 import argparse
-import bz2
 import concurrent.futures as cf
+from contextlib import closing
 import datetime as dt
 import json
 import math
@@ -50,7 +50,7 @@ SUPPLEMENTAL_CANDIDATES = [
 ]
 USER_AGENT = "MareaForecastJob/1.0 (https://github.com/massimopozzi1989-gif/marea-privacy/issues)"
 
-ICON_BASE = "https://opendata.dwd.de/weather/nwp/icon-eu/grib"
+ICON_BASE = "https://opendata.dwd.de/weather/nwp/v1/m/icon-eu/p"
 ICON_VARS = ["u_10m", "v_10m", "vmax_10m", "t_2m", "ww"]
 ICON_STEPS = list(range(0, 79)) + list(range(81, 121, 3))
 
@@ -198,16 +198,58 @@ def put_wind(series: Series, hour: int, u: np.ndarray, v: np.ndarray, only_missi
 # DWD ICON-EU
 # ---------------------------------------------------------------------------
 
+def icon_url(run: dt.datetime, field: str, step: int) -> str:
+    return f"{ICON_BASE}/{field.upper()}/r/{run:%Y-%m-%dT%H}%3A00/s/PT{step:03d}H00M.grib2"
+
+
 def latest_icon_run(now: dt.datetime) -> dt.datetime:
-    """Newest 00/06/12/18 run whose last file (120 h) is already published."""
+    """Newest main run whose 120 h wind components are both available."""
     base = now.replace(minute=0, second=0, microsecond=0, hour=now.hour - now.hour % 6)
     for back in range(0, 5):
         run = base - dt.timedelta(hours=6 * back)
-        stamp = run.strftime("%Y%m%d%H")
-        url = f"{ICON_BASE}/{run:%H}/ww/icon-eu_europe_regular-lat-lon_single-level_{stamp}_120_WW.grib2.bz2"
-        if requests.head(url, headers={"User-Agent": USER_AGENT}, timeout=30).status_code == 200:
+        if all(
+            requests.head(
+                icon_url(run, field, 120), headers={"User-Agent": USER_AGENT}, timeout=30,
+            ).status_code == 200
+            for field in ("u_10m", "v_10m")
+        ):
             return run
     raise RuntimeError("No complete ICON-EU run found")
+
+
+def unit_vectors(lat: np.ndarray, lon: np.ndarray) -> np.ndarray:
+    """Map angular coordinates in radians to the unit sphere."""
+    return np.column_stack((np.cos(lat) * np.cos(lon), np.cos(lat) * np.sin(lon), np.sin(lat)))
+
+
+def icon_grid_indices(lat: np.ndarray, lon: np.ndarray, points: np.ndarray) -> np.ndarray:
+    """Match beaches to native ICON-EU cell centers by great-circle distance."""
+    if not lat.size or lat.size != lon.size or not (np.isfinite(lat).all() and np.isfinite(lon).all()):
+        raise RuntimeError("Invalid ICON-EU grid coordinates")
+    # Europe extends beyond 1.57° latitude, while any latitude in radians is at most π/2.
+    if np.max(np.abs(lat)) > np.pi / 2:
+        lat, lon = np.deg2rad(lat), np.deg2rad(lon)
+    target_lat, target_lon = np.deg2rad(points).T
+    lon = (lon + np.pi) % (2 * np.pi) - np.pi
+    target_lon = (target_lon + np.pi) % (2 * np.pi) - np.pi
+    # Trim the European grid around the Italian beaches before computing distances.
+    margin = np.deg2rad(2.0)
+    nearby = np.flatnonzero(
+        (lat >= target_lat.min() - margin) & (lat <= target_lat.max() + margin)
+        & (lon >= target_lon.min() - margin) & (lon <= target_lon.max() + margin)
+    )
+    if not nearby.size:
+        raise RuntimeError("ICON-EU grid does not cover the forecast area")
+    grid = unit_vectors(lat[nearby], lon[nearby])
+    targets = unit_vectors(target_lat, target_lon)
+    minimum_similarity = np.cos(20 / 6371)  # reject points over 20 km from a cell center
+    indices = np.full(len(points), -1, dtype=int)
+    for start in range(0, len(points), 16):
+        similarities = targets[start:start + 16] @ grid.T
+        nearest = similarities.argmax(axis=1)
+        closest = similarities[np.arange(len(nearest)), nearest]
+        indices[start:start + len(nearest)] = np.where(closest >= minimum_similarity, nearby[nearest], -1)
+    return indices
 
 
 def load_icon(series: Series, points: np.ndarray) -> str:
@@ -215,15 +257,26 @@ def load_icon(series: Series, points: np.ndarray) -> str:
     stamp = run.strftime("%Y%m%d%H")
     log(f"ICON-EU run {stamp}: {len(ICON_STEPS)} steps x {len(ICON_VARS)} variables")
 
+    coordinates = []
+    for field in ("CLAT", "CLON"):
+        data = get(icon_url(run, field, 0))
+        if not data:
+            raise RuntimeError(f"ICON-EU grid field {field} is missing for run {stamp}")
+        with closing(read_messages(data)) as messages:
+            message = next(messages, None)
+            if message is None:
+                raise RuntimeError(f"ICON-EU grid field {field} is empty for run {stamp}")
+            _, _, values, _ = message
+            coordinates.append(values)
+    lat, lon = coordinates
+    idx = icon_grid_indices(lat, lon, points)
+    log(f"ICON-EU grid: {lat.size} native cells, {np.count_nonzero(idx >= 0)}/{len(idx)} forecast cells matched")
+
     def fetch(var: str, step: int):
-        url = (f"{ICON_BASE}/{run:%H}/{var}/icon-eu_europe_regular-lat-lon_single-level_"
-               f"{stamp}_{step:03d}_{var.upper()}.grib2.bz2")
-        raw = get(url)
-        return var, step, (bz2.decompress(raw) if raw else None)
+        return var, step, get(icon_url(run, var, step))
 
     by_step: dict[int, dict[str, np.ndarray]] = {}
     valid_by_step: dict[int, dt.datetime] = {}
-    idx = None
     # Threads only download; decoding stays on this thread. as_completed keeps
     # at most a few decompressed fields (~4 MB each) waiting in memory.
     with cf.ThreadPoolExecutor(max_workers=8) as pool:
@@ -232,9 +285,9 @@ def load_icon(series: Series, points: np.ndarray) -> str:
             var, step, data = future.result()
             if data is None:
                 continue
-            for valid, _, values, handle in read_messages(data):
-                if idx is None:
-                    idx = grid_indices(handle, points)
+            for valid, _, values, _ in read_messages(data):
+                if values.size != lat.size:
+                    raise RuntimeError(f"ICON-EU {var} +{step}h does not match the coordinate grid")
                 by_step.setdefault(step, {})[var] = sample(values, idx)
                 valid_by_step[step] = valid
 
