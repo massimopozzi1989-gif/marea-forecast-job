@@ -57,7 +57,7 @@ ICON_STEPS = list(range(0, 79)) + list(range(81, 121, 3))
 # Italy and its seas, with margin for the nearest-sea search.
 BBOX = dict(minimum_longitude=6.0, maximum_longitude=19.5, minimum_latitude=35.0, maximum_latitude=47.5)
 WAVE_DATASET = "cmems_mod_med_wav_anfc_4.2km_PT1H-i"
-SST_DATASET = "cmems_mod_med_phy-tem_anfc_4.2km-2D_PT1H-m"
+SST_DATASET = "cmems_mod_med_phy-temp_anfc_4.2km-2D_PT1H-m"
 SEA_SEARCH_CELLS = 3  # ~12 km at 1/24 degree: coves often fall on land cells
 
 
@@ -409,7 +409,8 @@ def load_copernicus_variables(series: Series, points: np.ndarray, dataset_id: st
     import copernicusmarine
     import xarray as xr
 
-    end = series.start + dt.timedelta(hours=HOURS - 1)
+    # Hourly means such as sea temperature are timestamped at the midpoint.
+    end = series.start + dt.timedelta(hours=HOURS - 1, minutes=30)
     ds = copernicusmarine.open_dataset(
         dataset_id=dataset_id, variables=list(mapping), start_datetime=series.start.replace(tzinfo=None),
         end_datetime=end.replace(tzinfo=None), **BBOX)
@@ -426,14 +427,21 @@ def load_copernicus_variables(series: Series, points: np.ndarray, dataset_id: st
     picked = ds[list(mapping)].isel(latitude=jj, longitude=ii).load()
     times = picked["time"].values.astype("datetime64[s]").astype(dt.datetime)
     for t, valid in enumerate(times):
-        hour = series.hour(valid.replace(tzinfo=dt.timezone.utc))
+        hour = series.hour(valid.replace(minute=0, second=0, tzinfo=dt.timezone.utc))
         if hour is None:
             continue
         for source, field in mapping.items():
             column = np.full(len(points), np.nan)
             column[ok] = picked[source].values[t]
             series.put(field, hour, column)
-    return True
+    has_data = False
+    for field in mapping.values():
+        available = np.isfinite(series.data[field])
+        covered_cells = available.any(axis=1).sum()
+        log(f"Copernicus {field}: {covered_cells}/{len(points)} cells, "
+            f"{available.any(axis=0).sum()}/{HOURS} hours")
+        has_data |= bool(covered_cells)
+    return has_data
 
 
 def load_copernicus(series: Series, points: np.ndarray) -> str:
